@@ -1,0 +1,11 @@
+target/
+*.class
+*.jar
+*.war
+.idea/
+*.iml
+.env
+.env.local
+*.log
+.DS_Store
+node_modules/

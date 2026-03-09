@@ -1,0 +1,131 @@
+═══════════════════════════════════════════════════════════════
+  IoT ALERT ENGINE — EXACT COMMANDS TO RUN (Step by Step)
+  Follow in ORDER. Copy-paste each block into your terminal.
+═══════════════════════════════════════════════════════════════
+
+────────────────────────────────────────────────────────────────
+STEP 1: Install AWS CLI (one-time)
+────────────────────────────────────────────────────────────────
+Windows:
+  Download: https://awscli.amazonaws.com/AWSCLIV2.msi
+  Install it, then open a NEW terminal and run:
+  aws --version   ← should show aws-cli/2.x.x
+
+────────────────────────────────────────────────────────────────
+STEP 2: Configure AWS CLI with your credentials
+────────────────────────────────────────────────────────────────
+  aws configure
+
+  When prompted:
+  AWS Access Key ID     → (get from AWS Console → IAM → Users → your user → Security credentials)
+  AWS Secret Access Key → (same place)
+  Default region name   → ap-south-1
+  Default output format → json
+
+────────────────────────────────────────────────────────────────
+STEP 3: Create GitHub repo
+────────────────────────────────────────────────────────────────
+  Go to: https://github.com/new
+  Repository name:  iot-alert-engine
+  Description:      Production IoT Alert Engine — AWS Lambda, DynamoDB, SNS, SQS, Redis, Docker, Kubernetes
+  Visibility:       Public
+  ✅ Add README:    NO (we have our own)
+  Click: Create repository
+
+────────────────────────────────────────────────────────────────
+STEP 4: Push this project to GitHub
+────────────────────────────────────────────────────────────────
+  Extract the downloaded ZIP to a folder, then open terminal there:
+
+  cd iot-alert-engine
+
+  git init
+  git add .
+  git commit -m "feat: initial production IoT Alert Engine — Lambda, DynamoDB, SNS, SQS, Redis, Docker, K8s"
+  git branch -M main
+  git remote add origin https://github.com/YOUR_GITHUB_USERNAME/iot-alert-engine.git
+  git push -u origin main
+
+  ← Replace YOUR_GITHUB_USERNAME with your actual GitHub username
+
+────────────────────────────────────────────────────────────────
+STEP 5: Add GitHub Secrets for CI/CD
+────────────────────────────────────────────────────────────────
+  Go to your GitHub repo → Settings → Secrets and variables → Actions
+  Add these secrets:
+
+  Name: AWS_ACCESS_KEY_ID      Value: (your AWS access key)
+  Name: AWS_SECRET_ACCESS_KEY  Value: (your AWS secret key)
+
+────────────────────────────────────────────────────────────────
+STEP 6: Install Java 17 + Maven (if not installed)
+────────────────────────────────────────────────────────────────
+  Download Java 17: https://adoptium.net/
+  Download Maven:   https://maven.apache.org/download.cgi
+  (Or use IntelliJ IDEA which bundles both)
+
+────────────────────────────────────────────────────────────────
+STEP 7: Build the JAR
+────────────────────────────────────────────────────────────────
+  mvn clean package -DskipTests
+
+  ← This creates: target/iot-alert-engine-1.0.0.jar
+
+────────────────────────────────────────────────────────────────
+STEP 8: Provision AWS Resources
+────────────────────────────────────────────────────────────────
+  On Windows (Git Bash or WSL):
+  chmod +x scripts/setup-aws.sh
+  ./scripts/setup-aws.sh
+
+  ⚠️  CHECK YOUR EMAIL — confirm the SNS subscription!
+  ⚠️  The script saves .env file with all your ARNs automatically.
+
+────────────────────────────────────────────────────────────────
+STEP 9: Run locally with Docker
+────────────────────────────────────────────────────────────────
+  docker-compose up --build
+
+  App:     http://localhost:8080
+  Swagger: http://localhost:8080/swagger-ui.html
+
+────────────────────────────────────────────────────────────────
+STEP 10: Test your API
+────────────────────────────────────────────────────────────────
+  Open Postman or run in terminal:
+
+  # Normal reading
+  curl -X POST http://localhost:8080/api/v1/sensor/ingest \
+    -H "Content-Type: application/json" \
+    -d "{\"deviceId\":\"DEV-001\",\"sensorType\":\"TEMPERATURE\",\"value\":25.0,\"location\":\"Lab-A\"}"
+
+  # Trigger WARNING alert
+  curl -X POST http://localhost:8080/api/v1/sensor/ingest \
+    -H "Content-Type: application/json" \
+    -d "{\"deviceId\":\"DEV-001\",\"sensorType\":\"TEMPERATURE\",\"value\":38.0,\"location\":\"Lab-A\"}"
+
+  # Trigger CRITICAL alert (check your email!)
+  curl -X POST http://localhost:8080/api/v1/sensor/ingest \
+    -H "Content-Type: application/json" \
+    -d "{\"deviceId\":\"DEV-002\",\"sensorType\":\"TEMPERATURE\",\"value\":55.0,\"location\":\"Server-Room\"}"
+
+  # View live dashboard
+  curl http://localhost:8080/api/v1/dashboard/live
+
+  # View device stats
+  curl http://localhost:8080/api/v1/device/DEV-001/stats
+
+════════════════════════════════════════════════════════════════
+  DONE! Your IoT Alert Engine is live on GitHub 🚀
+  Share this link with recruiters:
+  https://github.com/YOUR_USERNAME/iot-alert-engine
+════════════════════════════════════════════════════════════════
+
+ESTIMATED AWS COST (with $100 credit):
+  DynamoDB (PAY_PER_REQUEST) : ~$0.01/day for testing
+  Lambda (1M free requests)  : FREE for testing volume
+  SNS                        : First 1M notifications FREE
+  SQS                        : First 1M requests FREE
+  Total for 1 month testing  : < $5 easily
+
+You have plenty of credit — go build!
