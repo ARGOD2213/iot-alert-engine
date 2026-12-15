@@ -9,7 +9,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.services.sqs.SqsClient;
-import software.amazon.awssdk.services.sqs.model.*;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 
 import java.util.List;
 
@@ -31,12 +35,15 @@ public class SqsQueueService {
     public String enqueueEvent(SensorEvent event) {
         try {
             String body = objectMapper.writeValueAsString(event);
+            // FIFO rules: messages with the same group id are delivered in order, one at a time.
+            // Same deduplication id within 5 minutes = SQS keeps only the first copy.
+            // deviceId#timestamp is unique per reading, so a resend of the same reading is dropped.
+            String deduplicationId = event.getDeviceId() + "#" + event.getTimestamp();
             SendMessageRequest request = SendMessageRequest.builder()
                     .queueUrl(queueUrl)
                     .messageBody(body)
-                    .messageGroupId(event.getDeviceId())           // FIFO queue — group by device
-                    .messageDeduplicationId(event.getDeviceId()
-                            + "#" + event.getTimestamp())          // dedup key
+                    .messageGroupId(event.getDeviceId())
+                    .messageDeduplicationId(deduplicationId)
                     .build();
 
             SendMessageResponse response = sqsClient.sendMessage(request);
@@ -56,6 +63,7 @@ public class SqsQueueService {
             SendMessageRequest request = SendMessageRequest.builder()
                     .queueUrl(queueUrl)
                     .messageBody(body)
+                    // One group for all alerts = strict global order for alerts (but no parallelism).
                     .messageGroupId("ALERTS")
                     .messageDeduplicationId(alert.getAlertId())
                     .build();
@@ -96,24 +104,30 @@ public class SqsQueueService {
             log.info("Polling SQS: {} messages received", messages.size());
         }
 
-        for (Message msg : messages) {
+        for (Message message : messages) {
             try {
-                processMessage(msg);
-                // Delete on success
+                processMessage(message);
+                // Delete only after success. If we crash before this line, the message becomes
+                // visible again after the visibility timeout and is retried (at-least-once).
                 sqsClient.deleteMessage(DeleteMessageRequest.builder()
                         .queueUrl(queueUrl)
-                        .receiptHandle(msg.receiptHandle())
+                        .receiptHandle(message.receiptHandle())
                         .build());
             } catch (Exception e) {
-                log.error("Failed to process SQS message {}: {}", msg.messageId(), e.getMessage());
-                // Message will return to queue after visibility timeout
+                // Not deleted -> back on the queue after 30 s; after maxReceiveCount it goes to the DLQ
+                // (the redrive policy is configured on the queue in AWS, see scripts/setup-aws.sh).
+                log.error("Failed to process SQS message {}: {}", message.messageId(), e.getMessage());
             }
         }
     }
 
     private void processMessage(Message message) {
-        log.info("Processing SQS message: id={}, body={}", message.messageId(),
-                message.body().substring(0, Math.min(100, message.body().length())));
+        String body = message.body();
+        String preview = body;
+        if (body.length() > 100) {
+            preview = body.substring(0, 100);
+        }
+        log.info("Processing SQS message: id={}, body={}", message.messageId(), preview);
         // Downstream processing logic — extend here for notification dispatch, archival etc.
     }
 }

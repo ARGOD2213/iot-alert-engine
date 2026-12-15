@@ -53,22 +53,33 @@ public class AlertCooldownService {
 
     /** @return true if the caller should fire the alert, false if it is inside a cooldown window. */
     public boolean tryAcquire(String deviceId, String sensorType, String severity) {
+        // A zero or negative window means "cooldown disabled": always alert.
         if (window.isZero() || window.isNegative()) {
             return true;
         }
         String key = key(deviceId, sensorType, severity);
         String criticalKey = key(deviceId, sensorType, "CRITICAL");
         boolean isWarning = "WARNING".equalsIgnoreCase(severity);
+
         try {
+            // De-escalation: a WARNING while a CRITICAL is still in cooldown should not page again.
             if (isWarning && Boolean.TRUE.equals(redisTemplate.hasKey(criticalKey))) {
                 return false;
             }
+            // SET key value NX PX window - Redis does "set only if absent" as ONE atomic command,
+            // so if two requests (or two API instances) race, exactly one gets true.
+            // The PX expiry ends the cooldown by itself; nobody has to clean the key up.
             Boolean claimed = redisTemplate.opsForValue()
                     .setIfAbsent(key, clock.instant().toString(), window);
             return Boolean.TRUE.equals(claimed);
         } catch (RuntimeException e) {
+            // Redis down: keep alerting with a per-instance map rather than stop alerting.
             log.warn("Redis unavailable for alert cooldown, using in-memory fallback: {}", e.getMessage());
-            return tryAcquireLocally(key, isWarning ? criticalKey : null);
+            String blockingKey = null;
+            if (isWarning) {
+                blockingKey = criticalKey;
+            }
+            return tryAcquireLocally(key, blockingKey);
         }
     }
 
@@ -82,20 +93,24 @@ public class AlertCooldownService {
         }
     }
 
-    private boolean tryAcquireLocally(String key, String blockingKey) {
+    /**
+     * In-memory version of the Redis claim, used only while Redis is down.
+     *
+     * <p>{@code synchronized} makes "check the expiry, then write a new expiry" one step for
+     * threads in this JVM, so two threads cannot both claim the same key. It does not protect
+     * across several API instances - that is the accepted trade-off of the fallback.
+     */
+    private synchronized boolean tryAcquireLocally(String key, String blockingKey) {
         Instant now = clock.instant();
         if (blockingKey != null && isActive(localClaims.get(blockingKey), now)) {
             return false;
         }
-        boolean[] acquired = {false};
-        localClaims.compute(key, (k, expiresAt) -> {
-            if (isActive(expiresAt, now)) {
-                return expiresAt;
-            }
-            acquired[0] = true;
-            return now.plus(window);
-        });
-        return acquired[0];
+        Instant currentExpiry = localClaims.get(key);
+        if (isActive(currentExpiry, now)) {
+            return false;
+        }
+        localClaims.put(key, now.plus(window));
+        return true;
     }
 
     private static boolean isActive(Instant expiresAt, Instant now) {

@@ -33,19 +33,11 @@ public class SnsAlertService {
                     .subject("[IoT ALERT] " + alert.getSeverity() + " — " + alert.getSensorType()
                              + " on device " + alert.getDeviceId())
                     .message(message)
+                    // Message attributes let SNS subscriptions filter, e.g. "only CRITICAL to SMS".
                     .messageAttributes(Map.of(
-                        "severity", MessageAttributeValue.builder()
-                                .dataType("String")
-                                .stringValue(alert.getSeverity())
-                                .build(),
-                        "sensorType", MessageAttributeValue.builder()
-                                .dataType("String")
-                                .stringValue(alert.getSensorType())
-                                .build(),
-                        "deviceId", MessageAttributeValue.builder()
-                                .dataType("String")
-                                .stringValue(alert.getDeviceId())
-                                .build()
+                        "severity", stringAttribute(alert.getSeverity()),
+                        "sensorType", stringAttribute(alert.getSensorType()),
+                        "deviceId", stringAttribute(alert.getDeviceId())
                     ))
                     .build();
 
@@ -55,7 +47,15 @@ public class SnsAlertService {
 
         } catch (Exception e) {
             log.error("Failed to publish SNS alert for device {}: {}", alert.getDeviceId(), e.getMessage());
+            // Rethrow so SensorEventService knows the page did not go out and releases the cooldown.
             throw new RuntimeException("SNS publish failed", e);
         }
+    }
+
+    private static MessageAttributeValue stringAttribute(String value) {
+        return MessageAttributeValue.builder()
+                .dataType("String")
+                .stringValue(value)
+                .build();
     }
 }

@@ -8,52 +8,90 @@ import java.util.Map;
 /**
  * Single source of truth for sensor thresholds, used by both the Spring Boot API and
  * {@code SensorIngestLambdaHandler}. Plain Java (no Spring dependencies) so the Lambda can
- * instantiate it directly.
+ * create it with {@code new ThresholdConfig()}.
  *
- * <p>Boundaries are inclusive: a value equal to the WARNING threshold is WARNING, a value equal
- * to the CRITICAL threshold is CRITICAL. Unknown sensor types are NORMAL (never alert on data we
- * cannot interpret). MOTION is a binary security signal and is capped at WARNING.
+ * <p>Rules:
+ * <ul>
+ *   <li>Boundaries are inclusive: a value equal to the WARNING threshold is WARNING, a value equal
+ *   to the CRITICAL threshold is CRITICAL.</li>
+ *   <li>Unknown sensor types are NORMAL: we never alert on data we cannot interpret.</li>
+ *   <li>MOTION is a binary security signal (1 = detected) and is capped at WARNING.</li>
+ * </ul>
  */
 @Component
 public class ThresholdConfig {
 
-    /** WARNING threshold, CRITICAL threshold. */
-    public static final Map<String, double[]> THRESHOLDS = Map.of(
-        "TEMPERATURE",  new double[]{35.0, 50.0},      // Celsius
-        "HUMIDITY",     new double[]{70.0, 90.0},      // %
-        "PRESSURE",     new double[]{1020.0, 1040.0},  // hPa
-        "CO2",          new double[]{1000.0, 2000.0},  // ppm
-        "MOTION",       new double[]{1.0, Double.POSITIVE_INFINITY} // 1 = detected, never CRITICAL
+    public static final String NORMAL = "NORMAL";
+    public static final String WARNING = "WARNING";
+    public static final String CRITICAL = "CRITICAL";
+
+    /** The two limits for one sensor type. */
+    public record Levels(double warning, double critical) {
+    }
+
+    public static final Map<String, Levels> THRESHOLDS = Map.of(
+        "TEMPERATURE", new Levels(35.0, 50.0),      // Celsius
+        "HUMIDITY",    new Levels(70.0, 90.0),      // %
+        "PRESSURE",    new Levels(1020.0, 1040.0),  // hPa
+        "CO2",         new Levels(1000.0, 2000.0),  // ppm
+        "MOTION",      new Levels(1.0, Double.POSITIVE_INFINITY) // never CRITICAL
     );
 
+    /** @return NORMAL, WARNING or CRITICAL for this reading. */
     public String evaluate(String sensorType, double value) {
-        double[] levels = levels(sensorType);
-        if (levels == null || Double.isNaN(value)) {
-            return "NORMAL";
+        Levels levels = findLevels(sensorType);
+        if (levels == null) {
+            return NORMAL;
         }
-        if (value >= levels[1]) return "CRITICAL";
-        if (value >= levels[0]) return "WARNING";
-        return "NORMAL";
+        if (Double.isNaN(value)) {
+            return NORMAL;
+        }
+        if (value >= levels.critical()) {
+            return CRITICAL;
+        }
+        if (value >= levels.warning()) {
+            return WARNING;
+        }
+        return NORMAL;
     }
 
     public double getWarningThreshold(String sensorType) {
-        double[] levels = levels(sensorType);
-        return levels != null ? levels[0] : 0;
+        Levels levels = findLevels(sensorType);
+        if (levels == null) {
+            return 0;
+        }
+        return levels.warning();
     }
 
     public double getCriticalThreshold(String sensorType) {
-        double[] levels = levels(sensorType);
-        return levels != null && Double.isFinite(levels[1]) ? levels[1] : 0;
+        Levels levels = findLevels(sensorType);
+        if (levels == null) {
+            return 0;
+        }
+        // MOTION has no CRITICAL level (infinity); report 0 instead of an infinite number.
+        if (Double.isInfinite(levels.critical())) {
+            return 0;
+        }
+        return levels.critical();
+    }
+
+    /** The threshold that was crossed: the CRITICAL limit for CRITICAL, otherwise the WARNING limit. */
+    public double getThresholdForStatus(String sensorType, String status) {
+        if (CRITICAL.equals(status)) {
+            return getCriticalThreshold(sensorType);
+        }
+        return getWarningThreshold(sensorType);
     }
 
     public boolean isKnownSensorType(String sensorType) {
-        return levels(sensorType) != null;
+        return findLevels(sensorType) != null;
     }
 
-    private static double[] levels(String sensorType) {
+    private static Levels findLevels(String sensorType) {
         if (sensorType == null) {
             return null;
         }
-        return THRESHOLDS.get(sensorType.trim().toUpperCase(Locale.ROOT));
+        String normalisedType = sensorType.trim().toUpperCase(Locale.ROOT);
+        return THRESHOLDS.get(normalisedType);
     }
 }

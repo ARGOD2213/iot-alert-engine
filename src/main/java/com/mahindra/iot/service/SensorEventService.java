@@ -13,7 +13,10 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.*;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Ingest pipeline: evaluate thresholds -> persist -> (if breached and not in cooldown) alert.
@@ -35,103 +38,169 @@ public class SensorEventService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final AlertCooldownService alertCooldownService;
 
+    /** Redis list holding the newest readings (newest first) for the live dashboard. */
     private static final String LIVE_EVENTS_KEY = "live:events";
+    /** Redis hash: deviceId -> latest alert for that device. */
     private static final String LATEST_ALERTS_KEY = "alerts:latest";
     private static final int LIVE_EVENTS_MAX = 50;
 
+    // ── INGEST ──────────────────────────────────────────────────────────────
+
+    /**
+     * Stores one reading and, if it breaches a threshold, fires an alert.
+     *
+     * <p>The read caches are cleared because a new reading changes the dashboard, the device
+     * stats and possibly the alert history.
+     */
     @CacheEvict(value = {"live-dashboard", "device-stats", "alert-history"}, allEntries = true)
     public SensorEvent ingestEvent(SensorIngestRequest request) {
-        String timestamp = Instant.now().toString();
         String status = thresholdConfig.evaluate(request.getSensorType(), request.getValue());
+        SensorEvent event = buildEvent(request, status);
 
-        SensorEvent event = SensorEvent.builder()
-                .deviceId(request.getDeviceId())
-                .timestamp(timestamp)
-                .sensorType(request.getSensorType().toUpperCase())
-                .value(request.getValue())
-                .unit(request.getUnit() != null ? request.getUnit() : "")
-                .location(request.getLocation() != null ? request.getLocation() : "unknown")
-                .status(status)
-                .thresholdValue("CRITICAL".equals(status)
-                        ? thresholdConfig.getCriticalThreshold(request.getSensorType())
-                        : thresholdConfig.getWarningThreshold(request.getSensorType()))
-                .processedAt(timestamp)
-                .build();
-
-        // Persist first: if this fails the request fails and the client can retry.
+        // Step 1 - persist first. If DynamoDB fails, the exception goes back to the client
+        // (HTTP 500) and the client can safely retry; nothing else has happened yet.
         repository.save(event);
 
+        // Step 2 - best-effort live dashboard cache.
         pushLiveEvent(event);
 
-        if ("WARNING".equals(status) || "CRITICAL".equals(status)) {
-            if (alertCooldownService.tryAcquire(event.getDeviceId(), event.getSensorType(), status)) {
-                fireAlert(event);
-            } else {
-                event.setAlertSuppressed(true);
-                log.info("Alert suppressed (cooldown): device={}, type={}, severity={}",
-                        event.getDeviceId(), event.getSensorType(), status);
-            }
+        // Step 3 - alert only for WARNING / CRITICAL, and only once per cooldown window.
+        if (isAlertSeverity(status)) {
+            alertIfNotInCooldown(event, status);
         }
 
-        // Every reading also goes to SQS for downstream consumers (best-effort).
-        try {
-            sqsQueueService.enqueueEvent(event);
-        } catch (RuntimeException e) {
-            log.error("Event stored but not enqueued to SQS: device={}, error={}", event.getDeviceId(), e.getMessage());
-        }
+        // Step 4 - every reading also goes to SQS for downstream consumers (best-effort).
+        enqueueEventBestEffort(event);
 
         log.info("Ingested event: device={}, type={}, value={}, status={}",
                 request.getDeviceId(), request.getSensorType(), request.getValue(), status);
         return event;
     }
 
+    private SensorEvent buildEvent(SensorIngestRequest request, String status) {
+        String timestamp = Instant.now().toString();
+
+        String unit = request.getUnit();
+        if (unit == null) {
+            unit = "";
+        }
+        String location = request.getLocation();
+        if (location == null) {
+            location = "unknown";
+        }
+        double crossedThreshold = thresholdConfig.getThresholdForStatus(request.getSensorType(), status);
+
+        return SensorEvent.builder()
+                .deviceId(request.getDeviceId())
+                .timestamp(timestamp)
+                .sensorType(request.getSensorType().toUpperCase())
+                .value(request.getValue())
+                .unit(unit)
+                .location(location)
+                .status(status)
+                .thresholdValue(crossedThreshold)
+                .processedAt(timestamp)
+                .build();
+    }
+
+    private static boolean isAlertSeverity(String status) {
+        return ThresholdConfig.WARNING.equals(status) || ThresholdConfig.CRITICAL.equals(status);
+    }
+
+    private void alertIfNotInCooldown(SensorEvent event, String status) {
+        // The cooldown claim is an atomic Redis SET NX, so two concurrent requests for the same
+        // device + sensor + severity cannot both get "true" - only one alert is sent.
+        boolean claimed = alertCooldownService.tryAcquire(event.getDeviceId(), event.getSensorType(), status);
+        if (claimed) {
+            fireAlert(event);
+        } else {
+            event.setAlertSuppressed(true);
+            log.info("Alert suppressed (cooldown): device={}, type={}, severity={}",
+                    event.getDeviceId(), event.getSensorType(), status);
+        }
+    }
+
+    private void enqueueEventBestEffort(SensorEvent event) {
+        try {
+            sqsQueueService.enqueueEvent(event);
+        } catch (RuntimeException e) {
+            log.error("Event stored but not enqueued to SQS: device={}, error={}", event.getDeviceId(), e.getMessage());
+        }
+    }
+
+    // ── ALERT ───────────────────────────────────────────────────────────────
+
     private void fireAlert(SensorEvent event) {
-        String alertId = UUID.randomUUID().toString();
-        Alert alert = Alert.builder()
-                .alertId(alertId)
+        Alert alert = buildAlert(event);
+
+        publishToSns(alert, event);
+        enqueueAlertToSqs(alert);
+        saveAlertIdOnEvent(event, alert.getAlertId());
+        cacheLatestAlert(event.getDeviceId(), alert);
+
+        log.warn("ALERT FIRED: alertId={}, device={}, severity={}",
+                alert.getAlertId(), event.getDeviceId(), event.getStatus());
+    }
+
+    private Alert buildAlert(SensorEvent event) {
+        String message = String.format("[%s] Device %s: %s reading %.2f %s exceeds threshold %.2f",
+                event.getStatus(), event.getDeviceId(), event.getSensorType(),
+                event.getValue(), event.getUnit(), event.getThresholdValue());
+
+        return Alert.builder()
+                .alertId(UUID.randomUUID().toString())
                 .deviceId(event.getDeviceId())
                 .sensorType(event.getSensorType())
                 .value(event.getValue())
                 .threshold(event.getThresholdValue())
                 .severity(event.getStatus())
-                .message(String.format("[%s] Device %s: %s reading %.2f %s exceeds threshold %.2f",
-                        event.getStatus(), event.getDeviceId(), event.getSensorType(),
-                        event.getValue(), event.getUnit(), event.getThresholdValue()))
+                .message(message)
                 .timestamp(event.getTimestamp())
                 .build();
+    }
 
+    private void publishToSns(Alert alert, SensorEvent event) {
         try {
-            alert.setSnsMessageId(snsAlertService.publishAlert(alert));
+            String snsMessageId = snsAlertService.publishAlert(alert);
+            alert.setSnsMessageId(snsMessageId);
         } catch (RuntimeException e) {
-            // Let the next breaching reading try again instead of staying silent for the window.
+            // Release the cooldown so the next breaching reading tries again,
+            // instead of staying silent for the whole window after a failed page.
             alertCooldownService.release(event.getDeviceId(), event.getSensorType(), event.getStatus());
-            log.error("Alert {} not published to SNS, cooldown released: {}", alertId, e.getMessage());
+            log.error("Alert {} not published to SNS, cooldown released: {}", alert.getAlertId(), e.getMessage());
         }
+    }
 
+    private void enqueueAlertToSqs(Alert alert) {
         try {
-            alert.setSqsMessageId(sqsQueueService.enqueueAlert(alert));
+            String sqsMessageId = sqsQueueService.enqueueAlert(alert);
+            alert.setSqsMessageId(sqsMessageId);
         } catch (RuntimeException e) {
-            log.error("Alert {} not enqueued to SQS: {}", alertId, e.getMessage());
+            log.error("Alert {} not enqueued to SQS: {}", alert.getAlertId(), e.getMessage());
         }
+    }
 
+    private void saveAlertIdOnEvent(SensorEvent event, String alertId) {
         event.setAlertId(alertId);
         try {
+            // Same deviceId + timestamp key, so this overwrites the row saved in step 1.
             repository.save(event);
         } catch (RuntimeException e) {
             log.error("Alert {} fired but alertId not persisted on event: {}", alertId, e.getMessage());
         }
+    }
 
+    private void cacheLatestAlert(String deviceId, Alert alert) {
         try {
-            redisTemplate.opsForHash().put(LATEST_ALERTS_KEY, event.getDeviceId(), alert);
+            redisTemplate.opsForHash().put(LATEST_ALERTS_KEY, deviceId, alert);
         } catch (RuntimeException e) {
             log.warn("Redis unavailable, latest-alert cache not updated: {}", e.getMessage());
         }
-
-        log.warn("ALERT FIRED: alertId={}, device={}, severity={}", alertId, event.getDeviceId(), event.getStatus());
     }
 
     private void pushLiveEvent(SensorEvent event) {
         try {
+            // LPUSH then LTRIM keeps only the newest LIVE_EVENTS_MAX readings.
             redisTemplate.opsForList().leftPush(LIVE_EVENTS_KEY, event);
             redisTemplate.opsForList().trim(LIVE_EVENTS_KEY, 0, LIVE_EVENTS_MAX - 1);
         } catch (RuntimeException e) {
@@ -139,26 +208,49 @@ public class SensorEventService {
         }
     }
 
+    // ── READS ───────────────────────────────────────────────────────────────
+
     @Cacheable(value = "live-dashboard")
     public List<Object> getLiveDashboard() {
         List<Object> events = redisTemplate.opsForList().range(LIVE_EVENTS_KEY, 0, LIVE_EVENTS_MAX - 1);
-        return events != null ? events : Collections.emptyList();
+        if (events == null) {
+            return Collections.emptyList();
+        }
+        return events;
     }
 
     @Cacheable(value = "device-stats", key = "#deviceId")
     public Map<String, Object> getDeviceStats(String deviceId) {
         List<SensorEvent> events = repository.findByDeviceId(deviceId);
-        long warnings = events.stream().filter(e -> "WARNING".equals(e.getStatus())).count();
-        long criticals = events.stream().filter(e -> "CRITICAL".equals(e.getStatus())).count();
-        OptionalDouble avg = events.stream().mapToDouble(SensorEvent::getValue).average();
+
+        long warnings = 0;
+        long criticals = 0;
+        double sum = 0;
+        for (SensorEvent event : events) {
+            if (ThresholdConfig.WARNING.equals(event.getStatus())) {
+                warnings++;
+            }
+            if (ThresholdConfig.CRITICAL.equals(event.getStatus())) {
+                criticals++;
+            }
+            sum += event.getValue();
+        }
+
+        double averageValue = 0.0;
+        String latestEvent = "N/A";
+        if (!events.isEmpty()) {
+            averageValue = sum / events.size();
+            // The repository returns newest first, so index 0 is the latest reading.
+            latestEvent = events.get(0).getTimestamp();
+        }
 
         return Map.of(
             "deviceId", deviceId,
             "totalEvents", events.size(),
             "warnings", warnings,
             "criticals", criticals,
-            "averageValue", avg.orElse(0.0),
-            "latestEvent", events.isEmpty() ? "N/A" : events.get(0).getTimestamp()
+            "averageValue", averageValue,
+            "latestEvent", latestEvent
         );
     }
 

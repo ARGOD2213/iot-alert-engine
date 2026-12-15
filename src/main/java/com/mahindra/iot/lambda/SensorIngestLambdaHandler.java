@@ -62,11 +62,16 @@ public class SensorIngestLambdaHandler
 
     @Override
     public APIGatewayProxyResponseEvent handleRequest(APIGatewayProxyRequestEvent event, Context context) {
-        log(context, "Lambda invoked: requestId=" + (context != null ? context.getAwsRequestId() : "local"));
+        String requestId = "local";
+        if (context != null) {
+            requestId = context.getAwsRequestId();
+        }
+        log(context, "Lambda invoked: requestId=" + requestId);
 
+        // 1. Parse and validate. Bad input is the caller's fault -> 400, nothing is written.
         SensorIngestRequest request;
         try {
-            request = MAPPER.readValue(event.getBody() == null ? "" : event.getBody(), SensorIngestRequest.class);
+            request = parseBody(event.getBody());
         } catch (Exception e) {
             return json(400, Map.of("error", "Malformed JSON request body"));
         }
@@ -75,42 +80,18 @@ public class SensorIngestLambdaHandler
             return json(400, Map.of("error", validationError));
         }
 
+        // 2. Evaluate, store, alert. Any AWS failure here -> 500 so API Gateway's caller retries.
         try {
             String timestamp = Instant.now().toString();
             String sensorType = request.getSensorType().trim().toUpperCase();
             String status = thresholds.evaluate(sensorType, request.getValue());
 
-            Map<String, AttributeValue> item = new HashMap<>();
-            item.put("deviceId", attr(request.getDeviceId()));
-            item.put("timestamp", attr(timestamp));
-            item.put("sensorType", attr(sensorType));
-            item.put("value", AttributeValue.builder().n(String.valueOf(request.getValue())).build());
-            item.put("status", attr(status));
-            item.put("location", attr(request.getLocation() != null ? request.getLocation() : "unknown"));
-            dynamo.putItem(r -> r.tableName(TABLE_NAME).item(item));
+            saveEvent(request, sensorType, status, timestamp);
 
             String alertId = null;
-            if ("WARNING".equals(status) || "CRITICAL".equals(status)) {
-                alertId = UUID.randomUUID().toString();
-                Map<String, Object> alert = new LinkedHashMap<>();
-                alert.put("alertId", alertId);
-                alert.put("deviceId", request.getDeviceId());
-                alert.put("sensorType", sensorType);
-                alert.put("value", request.getValue());
-                alert.put("status", status);
-                alert.put("timestamp", timestamp);
-                String alertMsg = MAPPER.writeValueAsString(alert);
-
-                sns.publish(p -> p.topicArn(snsTopicArn)
-                        .subject("[IoT ALERT] " + status + " - " + sensorType)
-                        .message(alertMsg));
-
-                // The queue is FIFO: a group id is mandatory; group by device to keep per-device order.
-                String dedupId = alertId;
-                sqs.sendMessage(m -> m.queueUrl(sqsQueueUrl)
-                        .messageBody(alertMsg)
-                        .messageGroupId(request.getDeviceId())
-                        .messageDeduplicationId(dedupId));
+            boolean breached = "WARNING".equals(status) || "CRITICAL".equals(status);
+            if (breached) {
+                alertId = publishAlert(request, sensorType, status, timestamp);
                 log(context, "Alert fired: " + status + " for device " + request.getDeviceId());
             }
 
@@ -127,12 +108,74 @@ public class SensorIngestLambdaHandler
         }
     }
 
+    private static SensorIngestRequest parseBody(String body) throws Exception {
+        String json = body;
+        if (json == null) {
+            json = "";
+        }
+        return MAPPER.readValue(json, SensorIngestRequest.class);
+    }
+
+    private void saveEvent(SensorIngestRequest request, String sensorType, String status, String timestamp) {
+        String location = request.getLocation();
+        if (location == null) {
+            location = "unknown";
+        }
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("deviceId", attr(request.getDeviceId()));
+        item.put("timestamp", attr(timestamp));
+        item.put("sensorType", attr(sensorType));
+        item.put("value", AttributeValue.builder().n(String.valueOf(request.getValue())).build());
+        item.put("status", attr(status));
+        item.put("location", attr(location));
+        dynamo.putItem(putRequest -> putRequest.tableName(TABLE_NAME).item(item));
+    }
+
+    /** Sends the alert to SNS (people) and SQS (systems). Returns the new alert id. */
+    private String publishAlert(SensorIngestRequest request, String sensorType, String status,
+                                String timestamp) throws Exception {
+        String alertId = UUID.randomUUID().toString();
+        Map<String, Object> alert = new LinkedHashMap<>();
+        alert.put("alertId", alertId);
+        alert.put("deviceId", request.getDeviceId());
+        alert.put("sensorType", sensorType);
+        alert.put("value", request.getValue());
+        alert.put("status", status);
+        alert.put("timestamp", timestamp);
+        String alertJson = MAPPER.writeValueAsString(alert);
+
+        sns.publish(publishRequest -> publishRequest.topicArn(snsTopicArn)
+                .subject("[IoT ALERT] " + status + " - " + sensorType)
+                .message(alertJson));
+
+        // The queue is FIFO: a group id is mandatory. Grouping by device keeps per-device order;
+        // the alert id as deduplication id lets SQS drop an exact resend within 5 minutes.
+        sqs.sendMessage(sendRequest -> sendRequest.queueUrl(sqsQueueUrl)
+                .messageBody(alertJson)
+                .messageGroupId(request.getDeviceId())
+                .messageDeduplicationId(alertId));
+        return alertId;
+    }
+
     static String validate(SensorIngestRequest request) {
-        if (request == null) return "request body is required";
-        if (request.getDeviceId() == null || request.getDeviceId().isBlank()) return "deviceId is required";
-        if (request.getDeviceId().length() > 128) return "deviceId must be at most 128 characters";
-        if (request.getSensorType() == null || request.getSensorType().isBlank()) return "sensorType is required";
-        if (request.getValue() == null || !Double.isFinite(request.getValue())) return "value is required";
+        if (request == null) {
+            return "request body is required";
+        }
+        String deviceId = request.getDeviceId();
+        if (deviceId == null || deviceId.isBlank()) {
+            return "deviceId is required";
+        }
+        if (deviceId.length() > 128) {
+            return "deviceId must be at most 128 characters";
+        }
+        String sensorType = request.getSensorType();
+        if (sensorType == null || sensorType.isBlank()) {
+            return "sensorType is required";
+        }
+        Double value = request.getValue();
+        if (value == null || !Double.isFinite(value)) {
+            return "value is required";
+        }
         return null;
     }
 
@@ -152,8 +195,8 @@ public class SensorIngestLambdaHandler
         }
     }
 
-    private static AttributeValue attr(String val) {
-        return AttributeValue.builder().s(val).build();
+    private static AttributeValue attr(String text) {
+        return AttributeValue.builder().s(text).build();
     }
 
     /** Lazily created so tests that inject clients never build real AWS clients. */
