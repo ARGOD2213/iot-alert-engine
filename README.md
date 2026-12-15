@@ -142,7 +142,7 @@ Sensor type matching is case-insensitive.
 Prerequisites: Java 17, Maven, Docker.
 
 ```bash
-# App + Redis (+ MySQL, see note below)
+# App + Redis
 APP_USERNAME=device APP_PASSWORD=choose-a-password docker-compose up --build
 ```
 
@@ -155,8 +155,7 @@ The API listens on `http://localhost:8080`; Swagger UI is at `/swagger-ui.html`.
 | `AWS_REGION`, `SNS_TOPIC_ARN`, `SQS_QUEUE_URL` | see `application.properties` | AWS resources. `scripts/setup-aws.sh` provisions them. |
 | `REDIS_HOST`, `REDIS_PORT` | `localhost`, `6379` | Redis connection. |
 
-Note: the JPA starter and a MySQL datasource are still configured, but no entity uses them.
-All events are stored in DynamoDB.
+All events are stored in DynamoDB; there is no relational database.
 
 ### Example requests
 
@@ -207,7 +206,7 @@ If you send the same CRITICAL reading again within the cooldown window, the resp
 mvn -B verify
 ```
 
-This runs 54 tests and needs no AWS account or secrets. Unit tests mock the AWS clients and Redis.
+This runs 56 tests and needs no AWS account or secrets. Unit tests mock the AWS clients and Redis.
 `AlertCooldownRedisIntegrationTest` starts a real Redis with Testcontainers when Docker is
 available and is skipped otherwise.
 
@@ -218,6 +217,7 @@ available and is skipped otherwise.
 | `AlertCooldownRedisIntegrationTest` | Exactly one winner among 16 concurrent claims, TTL expiry, release |
 | `SensorEventServiceTest` | Persist-first ordering, best-effort side effects, SNS failure releases cooldown, suppression |
 | `SensorIngestLambdaHandlerTest` | Status codes, FIFO group and dedup ids, shared thresholds, no detail leaked on 500 |
+| `ApplicationContextSmokeTest` | Full context boots with mocked AWS clients and no DataSource |
 | `SensorControllerTest` | Auth (401 without credentials, public health, no CSRF), validation errors as ProblemDetail |
 
 CI (`.github/workflows/ci.yml`) runs `mvn verify` on every push and pull request.

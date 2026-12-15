@@ -15,7 +15,6 @@ data:
   AWS_REGION: "ap-south-1"
   REDIS_HOST: "redis-service"
   REDIS_PORT: "6379"
-  DB_URL: "jdbc:mysql://mysql-service:3306/iot_db"
 
 ---
 # ── Secret (base64 encode your values) ───────────────────────────────────────
@@ -30,8 +29,6 @@ stringData:
   AWS_SECRET_ACCESS_KEY: "YOUR_SECRET_KEY"
   SNS_TOPIC_ARN: "arn:aws:sns:ap-south-1:ACCOUNT_ID:iot-alerts"
   SQS_QUEUE_URL: "https://sqs.ap-south-1.amazonaws.com/ACCOUNT_ID/iot-events.fifo"
-  DB_USER: "iot_user"
-  DB_PASS: "iot_pass"
   APP_USERNAME: "device"
   APP_PASSWORD: "CHANGE_ME"
 
