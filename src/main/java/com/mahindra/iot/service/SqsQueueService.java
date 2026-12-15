@@ -73,6 +73,10 @@ public class SqsQueueService {
     /** Poll and process SQS messages every 10 seconds */
     @Scheduled(fixedDelay = 10000)
     public void pollQueue() {
+        if (queueUrl == null || queueUrl.isBlank() || queueUrl.contains("ACCOUNT_ID")) {
+            log.debug("SQS queue URL not configured - skipping poll");
+            return;
+        }
         ReceiveMessageRequest request = ReceiveMessageRequest.builder()
                 .queueUrl(queueUrl)
                 .maxNumberOfMessages(10)
@@ -80,7 +84,14 @@ public class SqsQueueService {
                 .visibilityTimeout(30)
                 .build();
 
-        List<Message> messages = sqsClient.receiveMessage(request).messages();
+        List<Message> messages;
+        try {
+            messages = sqsClient.receiveMessage(request).messages();
+        } catch (RuntimeException e) {
+            // Keep the scheduler alive; the next poll retries.
+            log.warn("SQS poll failed: {}", e.getMessage());
+            return;
+        }
         if (!messages.isEmpty()) {
             log.info("Polling SQS: {} messages received", messages.size());
         }

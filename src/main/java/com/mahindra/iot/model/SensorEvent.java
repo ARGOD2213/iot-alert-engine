@@ -23,6 +23,7 @@ public class SensorEvent {
     private String location;
     private String status;            // NORMAL | WARNING | CRITICAL | ALERT_SENT
     private String alertId;           // Set when SNS alert fired
+    private Boolean alertSuppressed;  // true when a breach was inside the alert cooldown window
     private Double thresholdValue;
     private String processedAt;
 

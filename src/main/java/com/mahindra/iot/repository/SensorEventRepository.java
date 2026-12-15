@@ -41,6 +41,7 @@ public class SensorEventRepository {
                         .build())
                 .items()
                 .stream()
+                .limit(100) // limit() above is the page size; stop paging after 100 items
                 .collect(Collectors.toList());
     }
 

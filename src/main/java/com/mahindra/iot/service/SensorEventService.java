@@ -15,6 +15,14 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.util.*;
 
+/**
+ * Ingest pipeline: evaluate thresholds -> persist -> (if breached and not in cooldown) alert.
+ *
+ * <p>Failure policy: persistence is required (a DynamoDB failure fails the request so the client
+ * retries). Everything after persistence is best-effort and never fails an ingest that was
+ * already stored: Redis caches, SNS and SQS errors are logged. If SNS fails the cooldown claim is
+ * released so the next breaching reading retries the alert.
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -25,11 +33,13 @@ public class SensorEventService {
     private final SnsAlertService snsAlertService;
     private final SqsQueueService sqsQueueService;
     private final RedisTemplate<String, Object> redisTemplate;
+    private final AlertCooldownService alertCooldownService;
 
     private static final String LIVE_EVENTS_KEY = "live:events";
+    private static final String LATEST_ALERTS_KEY = "alerts:latest";
     private static final int LIVE_EVENTS_MAX = 50;
 
-    @CacheEvict(value = {"live-dashboard", "device-stats"}, allEntries = true)
+    @CacheEvict(value = {"live-dashboard", "device-stats", "alert-history"}, allEntries = true)
     public SensorEvent ingestEvent(SensorIngestRequest request) {
         String timestamp = Instant.now().toString();
         String status = thresholdConfig.evaluate(request.getSensorType(), request.getValue());
@@ -42,24 +52,33 @@ public class SensorEventService {
                 .unit(request.getUnit() != null ? request.getUnit() : "")
                 .location(request.getLocation() != null ? request.getLocation() : "unknown")
                 .status(status)
-                .thresholdValue(thresholdConfig.getWarningThreshold(request.getSensorType()))
+                .thresholdValue("CRITICAL".equals(status)
+                        ? thresholdConfig.getCriticalThreshold(request.getSensorType())
+                        : thresholdConfig.getWarningThreshold(request.getSensorType()))
                 .processedAt(timestamp)
                 .build();
 
-        // Save to DynamoDB
+        // Persist first: if this fails the request fails and the client can retry.
         repository.save(event);
 
-        // Push to Redis live stream (capped list for real-time dashboard)
-        redisTemplate.opsForList().leftPush(LIVE_EVENTS_KEY, event);
-        redisTemplate.opsForList().trim(LIVE_EVENTS_KEY, 0, LIVE_EVENTS_MAX - 1);
+        pushLiveEvent(event);
 
-        // If threshold breached — fire alert pipeline
         if ("WARNING".equals(status) || "CRITICAL".equals(status)) {
-            fireAlert(event);
+            if (alertCooldownService.tryAcquire(event.getDeviceId(), event.getSensorType(), status)) {
+                fireAlert(event);
+            } else {
+                event.setAlertSuppressed(true);
+                log.info("Alert suppressed (cooldown): device={}, type={}, severity={}",
+                        event.getDeviceId(), event.getSensorType(), status);
+            }
         }
 
-        // Always enqueue to SQS for async downstream processing
-        sqsQueueService.enqueueEvent(event);
+        // Every reading also goes to SQS for downstream consumers (best-effort).
+        try {
+            sqsQueueService.enqueueEvent(event);
+        } catch (RuntimeException e) {
+            log.error("Event stored but not enqueued to SQS: device={}, error={}", event.getDeviceId(), e.getMessage());
+        }
 
         log.info("Ingested event: device={}, type={}, value={}, status={}",
                 request.getDeviceId(), request.getSensorType(), request.getValue(), status);
@@ -81,22 +100,43 @@ public class SensorEventService {
                 .timestamp(event.getTimestamp())
                 .build();
 
-        // Publish to SNS (email/SMS notification)
-        String snsMessageId = snsAlertService.publishAlert(alert);
-        alert.setSnsMessageId(snsMessageId);
+        try {
+            alert.setSnsMessageId(snsAlertService.publishAlert(alert));
+        } catch (RuntimeException e) {
+            // Let the next breaching reading try again instead of staying silent for the window.
+            alertCooldownService.release(event.getDeviceId(), event.getSensorType(), event.getStatus());
+            log.error("Alert {} not published to SNS, cooldown released: {}", alertId, e.getMessage());
+        }
 
-        // Enqueue to SQS (downstream consumers)
-        String sqsMessageId = sqsQueueService.enqueueAlert(alert);
-        alert.setSqsMessageId(sqsMessageId);
+        try {
+            alert.setSqsMessageId(sqsQueueService.enqueueAlert(alert));
+        } catch (RuntimeException e) {
+            log.error("Alert {} not enqueued to SQS: {}", alertId, e.getMessage());
+        }
 
-        // Update event with alertId
         event.setAlertId(alertId);
-        repository.save(event);
+        try {
+            repository.save(event);
+        } catch (RuntimeException e) {
+            log.error("Alert {} fired but alertId not persisted on event: {}", alertId, e.getMessage());
+        }
 
-        // Cache latest alert per device in Redis
-        redisTemplate.opsForHash().put("alerts:latest", event.getDeviceId(), alert);
+        try {
+            redisTemplate.opsForHash().put(LATEST_ALERTS_KEY, event.getDeviceId(), alert);
+        } catch (RuntimeException e) {
+            log.warn("Redis unavailable, latest-alert cache not updated: {}", e.getMessage());
+        }
 
         log.warn("ALERT FIRED: alertId={}, device={}, severity={}", alertId, event.getDeviceId(), event.getStatus());
+    }
+
+    private void pushLiveEvent(SensorEvent event) {
+        try {
+            redisTemplate.opsForList().leftPush(LIVE_EVENTS_KEY, event);
+            redisTemplate.opsForList().trim(LIVE_EVENTS_KEY, 0, LIVE_EVENTS_MAX - 1);
+        } catch (RuntimeException e) {
+            log.warn("Redis unavailable, live event not cached: {}", e.getMessage());
+        }
     }
 
     @Cacheable(value = "live-dashboard")
@@ -124,7 +164,7 @@ public class SensorEventService {
 
     @Cacheable(value = "alert-history")
     public Map<Object, Object> getAlertHistory() {
-        return redisTemplate.opsForHash().entries("alerts:latest");
+        return redisTemplate.opsForHash().entries(LATEST_ALERTS_KEY);
     }
 
     public List<SensorEvent> getDeviceHistory(String deviceId) {
