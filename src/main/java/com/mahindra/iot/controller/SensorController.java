@@ -34,7 +34,8 @@ public class SensorController {
             "deviceId", event.getDeviceId(),
             "timestamp", event.getTimestamp(),
             "status", event.getStatus(),
-            "alertFired", event.getAlertId() != null
+            "alertFired", event.getAlertId() != null,
+            "alertSuppressed", Boolean.TRUE.equals(event.getAlertSuppressed())
         ));
     }
 
