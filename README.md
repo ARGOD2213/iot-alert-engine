@@ -227,6 +227,8 @@ CI (`.github/workflows/ci.yml`) runs `mvn verify` on every push and pull request
 
 ## Known limitations
 
+See also [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+
 - The Lambda path has no Redis, so it does not apply the alert cooldown.
 - The in-memory cooldown fallback is per instance. With N pods and Redis down, up to N alerts can fire per window.
 - SQS deduplication only covers 5 minutes, so consumers should still be idempotent.
