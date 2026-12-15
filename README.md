@@ -384,6 +384,7 @@ mvn -B verify      # 57 tests, no AWS account needed; Docker is used for the rea
 | `SensorControllerTest` | 401 without credentials, public health, no CSRF needed, ProblemDetail validation errors, malformed JSON |
 | `SensorIngestLambdaHandlerTest` | 201/400/500, FIFO group + dedup ids, same thresholds as the API, no error detail leaked |
 | `ApplicationContextSmokeTest` | The whole context starts with mocked AWS clients and no DataSource |
+| `ProductionWiringTest` | The whole context starts with the real AWS clients from `AwsConfig` (dummy credentials, endpoints on a closed local port) and a real Redis; health is public, ingest needs credentials |
 
 CI (`.github/workflows/ci.yml`) runs `mvn -B verify` on every push and pull request.
 
