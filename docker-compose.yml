@@ -17,6 +17,9 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - SNS_TOPIC_ARN=${SNS_TOPIC_ARN}
       - SQS_QUEUE_URL=${SQS_QUEUE_URL}
+      - APP_USERNAME=${APP_USERNAME:-device}
+      - APP_PASSWORD=${APP_PASSWORD:-change-me-locally}
+      - ALERT_COOLDOWN_SECONDS=${ALERT_COOLDOWN_SECONDS:-300}
     depends_on:
       mysql:
         condition: service_healthy

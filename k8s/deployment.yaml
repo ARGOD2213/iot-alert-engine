@@ -32,6 +32,8 @@ stringData:
   SQS_QUEUE_URL: "https://sqs.ap-south-1.amazonaws.com/ACCOUNT_ID/iot-events.fifo"
   DB_USER: "iot_user"
   DB_PASS: "iot_pass"
+  APP_USERNAME: "device"
+  APP_PASSWORD: "CHANGE_ME"
 
 ---
 # ── IoT App Deployment ────────────────────────────────────────────────────────
